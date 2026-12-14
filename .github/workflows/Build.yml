@@ -1,0 +1,151 @@
+name: Build game APK
+
+# В корне репозитория: Game.zip (сборщик) и ваша игра одним из способов:
+#   - релиз с тегом "game", к нему приложен архив игры (до 2 ГБ);
+#   - архив игры прямо в репозитории (через браузер до 25 МБ);
+#   - папка game/ в репозитории;
+#   - прямая ссылка при ручном запуске.
+on:
+  push:
+    branches: ["**"]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      game_url:
+        description: "Прямая ссылка на архив с игрой (необязательно)"
+        default: ""
+      title:
+        description: "Своё название (необязательно)"
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  # Если имена файлов после распаковки "кракозябрами", укажите, например, cp932
+  ARCHIVE_ENCODING: ""
+
+jobs:
+  apk:
+    if: github.event_name != 'release' || github.event.release.tag_name == 'game'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      GAME_URL: ${{ github.event.inputs.game_url }}
+      CUSTOM_TITLE: ${{ github.event.inputs.title }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+
+      - name: Install tools
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq unar icoutils python3-pil
+
+      - name: Unpack builder
+        run: |
+          shopt -s nullglob nocaseglob
+          for z in *.zip; do
+            if unzip -l "$z" | grep -q 'ponscripter-android/app/build.gradle'; then
+              unzip -q "$z" -d "$RUNNER_TEMP/builder"
+              echo "ENGINE_ZIP=$z" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "::error::Не найден Game.zip в корне репозитория"
+          exit 1
+
+      - name: Get the game
+        run: |
+          shopt -s nullglob nocaseglob
+          SRC="$RUNNER_TEMP/src"
+          DL="$RUNNER_TEMP/dl"
+          mkdir -p "$SRC" "$DL"
+          arch=""
+          if [ -n "$GAME_URL" ]; then
+            curl -fL --retry 3 "$GAME_URL" -o "$DL/game.bin"
+            arch="$DL/game.bin"
+          elif gh release download game --dir "$DL" 2>/dev/null; then
+            parts=("$DL"/*.001)
+            if [ ${#parts[@]} -gt 0 ]; then arch="${parts[0]}"; else arch="$(ls -S "$DL"/* | head -1)"; fi
+          else
+            for f in *.zip *.7z *.rar *.tar *.tar.gz *.tgz; do
+              if [ "$f" != "$ENGINE_ZIP" ]; then arch="$f"; break; fi
+            done
+          fi
+          if [ -n "$arch" ]; then
+            echo "Архив игры: $arch"
+            unar -q -f -D ${ARCHIVE_ENCODING:+-e "$ARCHIVE_ENCODING"} -o "$SRC" "$arch"
+          elif [ -d game ]; then
+            cp -a game/. "$SRC/"
+          else
+            echo "::error::Игра не найдена. Создайте релиз с тегом game и приложите архив игры (или положите папку game/ в репозиторий)."
+            exit 1
+          fi
+          echo "GAME_ARCHIVE=$(basename "${arch:-game}")" >> "$GITHUB_ENV"
+          rm -rf "$DL"
+
+      - name: Name, icon and game files
+        run: |
+          /usr/bin/python3 "$RUNNER_TEMP/builder/ponscripter-android/scripts/port_prepare.py" \
+            --src "$RUNNER_TEMP/src" --repo "$GITHUB_WORKSPACE" \
+            --project "$RUNNER_TEMP/builder/ponscripter-android" \
+            --payload "$RUNNER_TEMP/payload" --archive "$GAME_ARCHIVE" \
+            --fallback "${GITHUB_REPOSITORY#*/}" --title "$CUSTOM_TITLE"
+          rm -rf "$RUNNER_TEMP/src"
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Fetch dependencies
+        run: bash "$RUNNER_TEMP/builder/ponscripter-android/scripts/fetch_deps.sh"
+
+      - name: Install NDK and CMake
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses >/dev/null || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+          validate-wrappers: false
+
+      - name: Build engine APK
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/builder/ponscripter-android"
+          gradle assembleDebug --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Show errors only
+        if: failure()
+        run: |
+          grep -n -E "error:|What went wrong|FAILED|fatal|undefined reference|CMake Error" -A4 "$RUNNER_TEMP/build.log" | head -150 || true
+
+      - name: Put the game into the APK and sign
+        run: |
+          P="$RUNNER_TEMP/builder/ponscripter-android"
+          BT="$ANDROID_HOME/build-tools/34.0.0"
+          APK="$RUNNER_TEMP/full.apk"
+          mv "$P/app/build/outputs/apk/debug/app-debug.apk" "$APK"
+          (cd "$RUNNER_TEMP/payload" && zip -q -0 -X -r "$APK" assets)
+          rm -rf "$RUNNER_TEMP/payload"
+          "$BT/zipalign" -f -p 4 "$APK" "$RUNNER_TEMP/aligned.apk"
+          rm "$APK"
+          "$BT/apksigner" sign --ks "$P/app/ponscripter.keystore" --ks-key-alias ponscripter \
+            --ks-pass pass:ponscripter --key-pass pass:ponscripter \
+            --out "$APK_NAME.apk" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" verify "$APK_NAME.apk"
+          ls -lh "$APK_NAME.apk"
+
+      - name: Publish release
+        run: |
+          gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" "$APK_NAME.apk" \
+            --target "${{ github.sha }}" --title "$APP_TITLE" --latest \
+            --notes "Скачайте $APK_NAME.apk и установите на телефон."
